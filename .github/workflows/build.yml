@@ -1,0 +1,96 @@
+
+name: "Dopamine Terminus: build and upload"
+
+on:
+  push:
+    branches:
+      - '4.x'
+    paths-ignore:
+      - ".gitignore"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Select newest Xcode
+        run: |
+          set -e
+          ls -d /Applications/Xcode*.app | sort -V
+          latest=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          sudo xcode-select -s "${latest}/Contents/Developer"
+          xcodebuild -version
+          xcodebuild -showsdks | grep iphoneos
+          
+      - name: Install dependencies
+        run: |
+          brew update
+          brew install make ldid dpkg openssl@3 zstd
+
+      - name: Configure GNU Make
+        run: |
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+
+      - name: Install Theos
+        run: |
+          git clone --recursive https://github.com/theos/theos.git "$RUNNER_TEMP/theos"
+          echo "THEOS=$RUNNER_TEMP/theos" >> "$GITHUB_ENV"
+
+      - name: Build trustcache
+        run: |
+          git clone https://github.com/CRKatri/trustcache.git
+          cd trustcache
+
+          export CFLAGS="$CFLAGS -I$(brew --prefix openssl@3)/include -arch arm64"
+          export LDFLAGS="$LDFLAGS -L$(brew --prefix openssl@3)/lib -arch arm64"
+
+          gmake OPENSSL=1 -j"$(sysctl -n hw.logicalcpu)"
+
+          sudo cp trustcache /opt/homebrew/bin/ || \
+          sudo cp trustcache /usr/local/bin/
+
+      - name: Download Procursus bootstraps
+        run: |
+          cd Application/Dopamine/Resources
+          chmod +x download_bootstraps.sh
+          ./download_bootstraps.sh
+
+          ls -lh bootstrap_1800.tar.zst bootstrap_1900.tar.zst
+
+      - name: Build Dopamine Terminus
+        run: |
+          set -e
+          export THEOS="$RUNNER_TEMP/theos"
+          export PATH="$THEOS/bin:$PATH"
+
+          gmake clean
+          gmake -j"$(sysctl -n hw.logicalcpu)" NIGHTLY=0
+
+      - name: Verify IPA
+        run: |
+          IPA="Application/Dopamine.ipa"
+
+          if [ ! -f "$IPA" ]; then
+            echo "ERROR: IPA was not generated!"
+            find Application -name "*.ipa" -o -name "*.tipa"
+            exit 1
+          fi
+
+          ls -lh "$IPA"
+          unzip -t "$IPA"
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Dopamine-Terminus-iPhone12-3-iOS27
+          path: Application/Dopamine.ipa
+          if-no-files-found: error
+          retention-days: 14
